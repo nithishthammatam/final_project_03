@@ -3,12 +3,16 @@
 import React, { useState, useEffect } from 'react';
 import Navbar from '@/components/Navbar';
 import ImageViewer from '@/components/ImageViewer';
-import { Upload, FileText, CheckCircle, Clock, Activity, Heart, Thermometer, Clipboard, Bell, Shield, FilePlus, AlertCircle, Home, Trash2, Folder, Download, File, X, Stethoscope, Calendar } from 'lucide-react';
+import SymptomChatbot from '@/components/SymptomChatbot';
+import LiveVitals from '@/components/LiveVitals';
+import LabReportOcr from '@/components/LabReportOcr';
+import { Upload, FileText, CheckCircle, Clock, Activity, Heart, Thermometer, Clipboard, Bell, Shield, FilePlus, AlertCircle, Home, Trash2, Folder, Download, File, X, Stethoscope, Calendar, Bot } from 'lucide-react';
 import { db, auth, storage } from '@/lib/firebase';
 import { collection, addDoc, query, where, onSnapshot, deleteDoc, doc, getDoc, orderBy } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
 import { useRouter } from 'next/navigation';
 import { getApiUrl } from '@/lib/config';
+import { generateDiagnosticReport } from '@/lib/report-generator';
 
 export default function PatientDashboard() {
     const [file, setFile] = useState<File | null>(null);
@@ -20,7 +24,7 @@ export default function PatientDashboard() {
 
     // New Features State
     const [activeTab, setActiveTab] = useState('overview');
-    const [medicalRecordsSubTab, setMedicalRecordsSubTab] = useState<'xray' | 'ecg'>('xray');
+    const [medicalRecordsSubTab, setMedicalRecordsSubTab] = useState<'xray' | 'ecg' | 'brain' | 'labs' | 'ortho'>('xray');
     const [consent, setConsent] = useState(false);
     const [showConsentDialog, setShowConsentDialog] = useState(false);
     const [symptoms, setSymptoms] = useState("");
@@ -35,6 +39,12 @@ export default function PatientDashboard() {
     const [ecgUploadProgress, setEcgUploadProgress] = useState("");
     const [ecgPrediction, setEcgPrediction] = useState<any>(null);
 
+    // Brain MRI State
+    const [brainMriFile, setBrainMriFile] = useState<File | null>(null);
+    const [brainMriUploading, setBrainMriUploading] = useState(false);
+    const [brainMriProgress, setBrainMriProgress] = useState("");
+    const [brainMriPrediction, setBrainMriPrediction] = useState<any>(null);
+
     // Symptom Entries State
     const [symptomEntries, setSymptomEntries] = useState<any[]>([]);
     const [latestSymptomResult, setLatestSymptomResult] = useState<any>(null);
@@ -44,12 +54,16 @@ export default function PatientDashboard() {
     const [apptDate, setApptDate] = useState("");
     const [appointments, setAppointments] = useState<any[]>([]);
 
+    // Notifications State (real-time)
+    const [notifications, setNotifications] = useState<any[]>([]);
+
     // File Storage State
     const [storedFiles, setStoredFiles] = useState<any[]>([]);
     const [uploadingFile, setUploadingFile] = useState(false);
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
     const [activeMeeting, setActiveMeeting] = useState<string | null>(null);
     const [fileCategory, setFileCategory] = useState("medical");
+    const [generatingPdf, setGeneratingPdf] = useState(false);
     const [fileDescription, setFileDescription] = useState("");
 
     const router = useRouter();
@@ -150,6 +164,51 @@ export default function PatientDashboard() {
             setAppointments(docs);
         });
         return () => unsubscribe();
+    }, []);
+
+    // Real-time Notifications Listener
+    useEffect(() => {
+        if (!auth.currentUser) return;
+        const uid = auth.currentUser.uid;
+
+        // Listen to reviewed records (doctor just reviewed your scan)
+        const recordsQ = query(
+            collection(db, "medical_records"),
+            where("patientId", "==", uid),
+            where("status", "==", "REVIEWED")
+        );
+        const unsubRecords = onSnapshot(recordsQ, (snap) => {
+            const reviewedNotes = snap.docs.map(d => ({
+                id: d.id,
+                type: "review",
+                message: `Dr. ${d.data().doctorName || "Provider"} reviewed your ${d.data().type || "X-Ray"} scan: "${d.data().fileName}"`,
+                timestamp: d.data().reviewedAt || d.data().uploadedAt,
+                color: "emerald"
+            }));
+
+            // Listen to scheduled appointments
+            const apptQ = query(
+                collection(db, "appointments"),
+                where("patientId", "==", uid),
+                where("status", "==", "SCHEDULED")
+            );
+            const unsubAppts = onSnapshot(apptQ, (apptSnap) => {
+                const apptNotes = apptSnap.docs.map(d => ({
+                    id: d.id,
+                    type: "appointment",
+                    message: `Appointment confirmed for ${d.data().date} at ${d.data().scheduledTime || "TBD"}.`,
+                    timestamp: d.data().requestedAt,
+                    color: "blue"
+                }));
+
+                const combined = [...reviewedNotes, ...apptNotes]
+                    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
+                    .slice(0, 8); // Cap at 8 notifications
+                setNotifications(combined);
+            });
+            return () => unsubAppts();
+        });
+        return () => unsubRecords();
     }, []);
 
     // Handle Booking
@@ -382,7 +441,12 @@ export default function PatientDashboard() {
                 aiUncertainty: data.uncertainty,
                 aiRiskLevel: data.risk_level,
                 symptomRisk: data.symptom_risk || "None",
-                heatmapUrl: heatmapURL
+                heatmapUrl: heatmapURL,
+                normal_probability: data.normal_probability ?? 0,
+                pneumonia_probability: data.pneumonia_probability ?? 0,
+                covid_probability: data.covid_probability ?? 0,
+                tb_probability: data.tb_probability ?? 0,
+                fracture_probability: data.fracture_probability ?? 0
             });
 
             setFile(null);
@@ -566,6 +630,7 @@ export default function PatientDashboard() {
 
     const xrayRecords = records.filter(r => r.type === "XRAY" || !r.type);
     const ecgRecords = records.filter(r => r.type === "ECG");
+    const brainRecords = records.filter(r => r.type === "BRAIN");
 
     return (
         <div className="min-h-screen bg-[#050505] text-white">
@@ -657,26 +722,70 @@ export default function PatientDashboard() {
                         <div className="space-y-6 max-w-6xl">
                             <h2 className="text-2xl font-bold">Welcome, {userProfile?.fullName || "Patient"}</h2>
 
-                            {/* Alerts / Notifications */}
-                            <div className="bg-yellow-500/10 border border-yellow-500/20 p-4 rounded-xl flex gap-3 items-start">
-                                <Bell className="text-yellow-400 shrink-0" size={20} />
-                                <div>
-                                    <h3 className="font-bold text-yellow-400 text-sm">Notifications</h3>
-                                    <p className="text-xs text-gray-300 mt-1">Dr. Smith reviewed your Chest X-Ray (2 hours ago).</p>
-                                    <p className="text-xs text-gray-300 mt-0.5">Appointment confirmed for Jan 24, 10:00 AM.</p>
+                            {/* Real-time Notifications */}
+                            <div className={`border rounded-xl p-4 ${notifications.length > 0 ? 'bg-yellow-500/10 border-yellow-500/20' : 'bg-emerald-500/10 border-emerald-500/20'}`}>
+                                <div className="flex items-center gap-3 mb-3">
+                                    <Bell className={notifications.length > 0 ? 'text-yellow-400' : 'text-emerald-400'} size={18} />
+                                    <h3 className={`font-bold text-sm ${notifications.length > 0 ? 'text-yellow-400' : 'text-emerald-400'}`}>
+                                        {notifications.length > 0 ? `Notifications (${notifications.length})` : 'All caught up! ✓'}
+                                    </h3>
+                                </div>
+                                {notifications.length === 0 && (
+                                    <p className="text-xs text-gray-400">No new notifications. Your reports and appointments will appear here in real-time.</p>
+                                )}
+                                <div className="space-y-2 max-h-40 overflow-y-auto">
+                                    {notifications.map((n) => (
+                                        <div key={n.id} className={`flex gap-2 items-start text-xs p-2 rounded-lg ${n.color === 'emerald' ? 'bg-emerald-500/10 text-emerald-200' : 'bg-blue-500/10 text-blue-200'}`}>
+                                            <span className="mt-0.5">{n.type === 'review' ? '🩺' : '📅'}</span>
+                                            <div className="flex-1">
+                                                <p>{n.message}</p>
+                                                {n.timestamp && <p className="text-[10px] opacity-50 mt-0.5">{new Date(n.timestamp).toLocaleString()}</p>}
+                                            </div>
+                                        </div>
+                                    ))}
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-2 gap-4">
-                                <div className="bg-black/20 p-4 rounded-xl border border-white/5">
-                                    <p className="text-gray-400 text-xs uppercase mb-2">Total Records</p>
-                                    <p className="text-3xl font-bold">{records.length}</p>
+                            {/* Live Stats Grid */}
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                <div className="bg-blue-500/10 p-4 rounded-xl border border-blue-500/20">
+                                    <p className="text-gray-400 text-xs uppercase mb-2">Total Scans</p>
+                                    <p className="text-3xl font-bold text-blue-400">{records.length}</p>
                                 </div>
-                                <div className="bg-black/20 p-4 rounded-xl border border-white/5">
-                                    <p className="text-gray-400 text-xs uppercase mb-2">Upcoming Visits</p>
-                                    <p className="text-3xl font-bold">{appointments.filter(a => a.status === 'SCHEDULED').length}</p>
+                                <div className="bg-emerald-500/10 p-4 rounded-xl border border-emerald-500/20">
+                                    <p className="text-gray-400 text-xs uppercase mb-2">Reviewed</p>
+                                    <p className="text-3xl font-bold text-emerald-400">{records.filter(r => r.status === 'REVIEWED').length}</p>
+                                </div>
+                                <div className="bg-yellow-500/10 p-4 rounded-xl border border-yellow-500/20">
+                                    <p className="text-gray-400 text-xs uppercase mb-2">Pending Review</p>
+                                    <p className="text-3xl font-bold text-yellow-400">{records.filter(r => r.status === 'PENDING_REVIEW').length}</p>
+                                </div>
+                                <div className="bg-purple-500/10 p-4 rounded-xl border border-purple-500/20">
+                                    <p className="text-gray-400 text-xs uppercase mb-2">Appointments</p>
+                                    <p className="text-3xl font-bold text-purple-400">{appointments.filter(a => a.status === 'SCHEDULED').length}</p>
                                 </div>
                             </div>
+
+                            {/* Recent Activity Feed */}
+                            {records.length > 0 && (
+                                <div className="bg-white/5 border border-white/10 rounded-2xl p-5">
+                                    <h3 className="font-bold text-sm text-gray-300 uppercase tracking-wider mb-4">Recent Activity</h3>
+                                    <div className="space-y-3">
+                                        {records.slice(0, 5).map(r => (
+                                            <div key={r.id} className="flex items-center gap-4 p-3 rounded-xl bg-black/20 hover:bg-black/40 transition">
+                                                <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${r.status === 'REVIEWED' ? 'bg-emerald-400' : 'bg-yellow-400'}`} />
+                                                <div className="flex-1 min-w-0">
+                                                    <p className="text-sm font-medium text-white truncate">{r.fileName}</p>
+                                                    <p className="text-xs text-gray-500">{r.type || 'X-RAY'} · {new Date(r.uploadedAt).toLocaleDateString()}</p>
+                                                </div>
+                                                <span className={`text-[10px] px-2 py-1 rounded-full font-bold uppercase shrink-0 ${r.status === 'REVIEWED' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-yellow-500/20 text-yellow-400'}`}>
+                                                    {r.status === 'REVIEWED' ? 'Reviewed' : 'Pending'}
+                                                </span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     )}
 
@@ -690,21 +799,177 @@ export default function PatientDashboard() {
                                 </h2>
                             </div>
 
-                            {/* Sub-tabs for X-Ray and ECG */}
+                            {/* Sub-tabs for X-Ray, ECG, Brain MRI */}
                             <div className="flex gap-2 bg-white/5 p-1 rounded-xl border border-white/10 w-fit">
                                 <button
                                     onClick={() => setMedicalRecordsSubTab('xray')}
-                                    className={`px-6 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'xray' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
+                                    className={`px-5 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'xray' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
                                 >
-                                    X-Ray Analysis
+                                    🫁 X-Ray
                                 </button>
                                 <button
                                     onClick={() => setMedicalRecordsSubTab('ecg')}
-                                    className={`px-6 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'ecg' ? 'bg-red-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
+                                    className={`px-5 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'ecg' ? 'bg-red-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
                                 >
-                                    ECG Analysis
+                                    ❤️ ECG
+                                </button>
+                                <button
+                                    onClick={() => setMedicalRecordsSubTab('brain')}
+                                    className={`px-5 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'brain' ? 'bg-purple-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
+                                >
+                                    🧠 Brain MRI
+                                </button>
+                                <button
+                                    onClick={() => setMedicalRecordsSubTab('ortho')}
+                                    className={`px-5 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'ortho' ? 'bg-amber-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
+                                >
+                                    🦴 Orthopedic
+                                </button>
+                                <button
+                                    onClick={() => setMedicalRecordsSubTab('labs')}
+                                    className={`px-5 py-2 rounded-lg font-medium transition ${medicalRecordsSubTab === 'labs' ? 'bg-emerald-600 text-white shadow-lg' : 'text-gray-400 hover:text-white'}`}
+                                >
+                                    🩸 Lab Reports (OCR)
                                 </button>
                             </div>
+
+                            {/* LABS OCR TAB */}
+                            {medicalRecordsSubTab === 'labs' && (
+                                <div className="h-[600px]">
+                                    <LabReportOcr />
+                                </div>
+                            )}
+
+                            {/* ORTHOPEDIC (BONE) TAB */}
+                            {medicalRecordsSubTab === 'ortho' && (
+                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                                    <div className="lg:col-span-1 space-y-4">
+                                        <div className="bg-gradient-to-br from-amber-900/20 to-amber-800/10 border border-amber-500/20 rounded-2xl p-6">
+                                            <h3 className="font-bold mb-4 flex items-center gap-2 text-amber-400">
+                                                <Upload size={18} /> Upload Bone X-Ray
+                                            </h3>
+                                            <p className="text-xs text-gray-500 mb-4">Upload a bone scan (Limb, Spine, etc.) for fracture analysis.</p>
+
+                                            <label className="block border-2 border-dashed border-amber-500/30 rounded-xl p-8 text-center hover:bg-amber-500/5 transition cursor-pointer">
+                                                <input type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} className="hidden" accept="image/*" />
+                                                <div>
+                                                    {file ? <p className="text-amber-400 font-bold">{file.name}</p> : <><p className="text-gray-400 mb-2">Click to browse bone scan</p></>}
+                                                </div>
+                                            </label>
+
+                                            <button
+                                                disabled={!file || uploading}
+                                                onClick={async () => {
+                                                    if (!file || !auth.currentUser) return;
+                                                    if (!consent) { setShowConsentDialog(true); return; }
+                                                    setUploading(true);
+                                                    setUploadProgress("Analyzing bone structure...");
+                                                    try {
+                                                        const formData = new FormData();
+                                                        formData.append("file", file);
+                                                        const response = await fetch(getApiUrl('/predict_fracture'), {
+                                                            method: "POST",
+                                                            body: formData
+                                                        });
+                                                        if (!response.ok) throw new Error("Fracture analysis failed");
+                                                        const data = await response.json();
+                                                        setXrayPrediction({ ...data, fileName: file.name, fileUrl: data.file_url });
+                                                        await addDoc(collection(db, "medical_records"), {
+                                                            patientId: auth.currentUser.uid,
+                                                            patientName: userProfile?.fullName || "Unknown",
+                                                            type: "ORTHO",
+                                                            fileUrl: data.file_url,
+                                                            fileName: file.name,
+                                                            status: "PENDING_REVIEW",
+                                                            uploadedAt: new Date().toISOString(),
+                                                            aiPrediction: data.prediction,
+                                                            aiConfidence: data.confidence,
+                                                            aiSeverity: data.severity,
+                                                            aiRiskLevel: data.risk_level,
+                                                            heatmapUrl: data.heatmap_url,
+                                                            normal_probability: data.normal_probability ?? 0,
+                                                            fracture_probability: data.fracture_probability ?? 0
+                                                        });
+                                                        setFile(null);
+                                                        setUploadProgress("Analysis Complete!");
+                                                        setTimeout(() => setUploadProgress(""), 2000);
+                                                    } catch (e: any) {
+                                                        alert(e.message);
+                                                    } finally {
+                                                        setUploading(false);
+                                                    }
+                                                }}
+                                                className="w-full bg-amber-600 hover:bg-amber-700 text-white font-bold py-3 rounded-lg mt-4 disabled:opacity-50 transition"
+                                            >
+                                                {uploading ? 'Analyzing...' : 'Detect Fracture'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div className="lg:col-span-2">
+                                        <h3 className="font-bold mb-4 flex items-center gap-2"><FileText size={18} className="text-amber-400" /> Orthopedic History</h3>
+                                        <div className="space-y-4">
+                                            {records.filter(r => r.type === 'ORTHO').length === 0 ? (
+                                                <div className="bg-white/5 border border-white/10 rounded-xl p-8 text-center text-gray-500">No orthopedic records yet.</div>
+                                            ) : (
+                                                records.filter(r => r.type === 'ORTHO').map(record => (
+                                                    <div key={record.id} className="bg-white/5 border border-white/10 rounded-xl overflow-hidden transition hover:bg-white/10">
+                                                        <div className="p-4 flex items-center justify-between cursor-pointer" onClick={() => setExpandedRecordId(expandedRecordId === record.id ? null : record.id)}>
+                                                            <div className="flex items-center gap-4">
+                                                                <div className="h-12 w-12 bg-black rounded-lg overflow-hidden border border-white/10 flex items-center justify-center">
+                                                                    <Activity size={24} className="text-amber-400" />
+                                                                </div>
+                                                                <div>
+                                                                    <p className="font-bold text-white">{record.fileName}</p>
+                                                                    <p className="text-xs text-gray-400">{new Date(record.uploadedAt).toLocaleDateString()}</p>
+                                                                </div>
+                                                            </div>
+                                                            <div className="flex items-center gap-2">
+                                                                <span className={`px-3 py-1 rounded-full text-xs font-bold ${record.status === 'REVIEWED' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-yellow-500/20 text-yellow-400'}`}>{record.status === 'REVIEWED' ? 'Reviewed' : 'Pending'}</span>
+                                                                <button onClick={(e) => handleDelete(record.id, e)} className="p-2 bg-white/5 hover:bg-red-500/20 rounded-full transition"><Trash2 size={16} /></button>
+                                                            </div>
+                                                        </div>
+                                                        {expandedRecordId === record.id && (
+                                                            <div className="px-4 pb-4 pt-0 border-t border-white/5 bg-black/20">
+                                                                <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+                                                                    <div className="relative aspect-square">
+                                                                        <ImageViewer imageUrl={record.fileUrl} fileName={record.fileName} alt="Orthopedic Scan" className="h-full w-full object-contain" />
+                                                                        {record.heatmapUrl && <img src={record.heatmapUrl} className="absolute inset-0 w-full h-full object-contain mix-blend-screen opacity-60" />}
+                                                                    </div>
+                                                                    <div className="space-y-4">
+                                                                        <div>
+                                                                            <p className="text-xs text-gray-500 uppercase font-bold">Primary Diagnosis</p>
+                                                                            <p className="text-xl font-black text-amber-400 uppercase">
+                                                                                {record.aiPrediction === 'NORMAL' ? 'HEALTHY BONE - NO FRACTURE' : record.aiPrediction}
+                                                                            </p>
+                                                                            <p className="text-sm text-gray-400">Confidence: {record.aiConfidence}%</p>
+                                                                        </div>
+                                                                        <div className="grid grid-cols-2 gap-2">
+                                                                            <div className="bg-white/5 p-3 rounded">
+                                                                                <p className="text-[10px] text-gray-500 uppercase">Severity</p>
+                                                                                <p className="font-bold">{record.aiSeverity}</p>
+                                                                            </div>
+                                                                            <div className="bg-white/5 p-3 rounded">
+                                                                                <p className="text-[10px] text-gray-500 uppercase">Risk</p>
+                                                                                <p className="font-bold text-amber-400">{record.aiRiskLevel}</p>
+                                                                            </div>
+                                                                        </div>
+                                                                        {record.doctorNote && (
+                                                                            <div className="bg-emerald-900/20 border border-emerald-500/20 p-3 rounded-lg">
+                                                                                <p className="text-xs font-bold text-emerald-400 uppercase italic">Dr. Notes</p>
+                                                                                <p className="text-sm text-gray-200">"{record.doctorNote}"</p>
+                                                                            </div>
+                                                                        )}
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                ))
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
 
                             {/* X-RAY TAB */}
                             {medicalRecordsSubTab === 'xray' && (
@@ -809,6 +1074,48 @@ export default function PatientDashboard() {
                                                                         />
                                                                     </div>
                                                                 </div>
+                                                                <div>
+                                                                    <div className="flex items-center justify-between mb-1">
+                                                                        <span className="text-sm text-gray-300 font-medium">COVID-19</span>
+                                                                        <span className="text-orange-400 font-bold">
+                                                                            {parseFloat(xrayPrediction.covid_probability || "0").toFixed(1)}%
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="w-full bg-gray-700 rounded-full h-2">
+                                                                        <div
+                                                                            className="bg-gradient-to-r from-orange-500 to-orange-400 h-2 rounded-full transition-all duration-500"
+                                                                            style={{ width: `${xrayPrediction.covid_probability || 0}%` }}
+                                                                        />
+                                                                    </div>
+                                                                </div>
+                                                                <div>
+                                                                    <div className="flex items-center justify-between mb-1">
+                                                                        <span className="text-sm text-gray-300 font-medium">Tuberculosis</span>
+                                                                        <span className="text-purple-400 font-bold">
+                                                                            {parseFloat(xrayPrediction.tb_probability || "0").toFixed(1)}%
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="w-full bg-gray-700 rounded-full h-2">
+                                                                        <div
+                                                                            className="bg-gradient-to-r from-purple-500 to-purple-400 h-2 rounded-full transition-all duration-500"
+                                                                            style={{ width: `${xrayPrediction.tb_probability || 0}%` }}
+                                                                        />
+                                                                    </div>
+                                                                </div>
+                                                                <div>
+                                                                    <div className="flex items-center justify-between mb-1">
+                                                                        <span className="text-sm text-gray-300 font-medium">Bone Fracture</span>
+                                                                        <span className="text-yellow-400 font-bold">
+                                                                            {parseFloat(xrayPrediction.fracture_probability || "0").toFixed(1)}%
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="w-full bg-gray-700 rounded-full h-2">
+                                                                        <div
+                                                                            className="bg-gradient-to-r from-yellow-500 to-yellow-400 h-2 rounded-full transition-all duration-500"
+                                                                            style={{ width: `${xrayPrediction.fracture_probability || 0}%` }}
+                                                                        />
+                                                                    </div>
+                                                                </div>
                                                             </div>
                                                         </div>
                                                     )}
@@ -894,6 +1201,37 @@ export default function PatientDashboard() {
                                                             <span className="font-bold text-gray-300">⚠️ Medical Disclaimer:</span> This AI analysis is for screening purposes only and should not replace professional medical diagnosis. Please consult with a qualified healthcare provider for proper evaluation and treatment.
                                                         </p>
                                                     </div>
+
+                                                    {/* Download PDF Button */}
+                                                    <button
+                                                        disabled={generatingPdf}
+                                                        onClick={async () => {
+                                                            setGeneratingPdf(true);
+                                                            try {
+                                                                await generateDiagnosticReport({
+                                                                    patientName: userProfile?.fullName || 'Patient',
+                                                                    patientId: auth.currentUser?.uid || 'N/A',
+                                                                    patientEmail: auth.currentUser?.email || 'N/A',
+                                                                    patientMobile: userProfile?.mobile || 'N/A',
+                                                                    fileName: xrayPrediction.fileName || 'xray',
+                                                                    type: 'XRAY',
+                                                                    prediction: xrayPrediction.prediction,
+                                                                    confidence: String(xrayPrediction.confidence),
+                                                                    severity: xrayPrediction.severity,
+                                                                    riskLevel: xrayPrediction.risk_level,
+                                                                    uploadedAt: new Date().toISOString(),
+                                                                    fileUrl: xrayPrediction.fileUrl,
+                                                                    heatmapUrl: xrayPrediction.heatmapUrl,
+                                                                });
+                                                            } finally {
+                                                                setGeneratingPdf(false);
+                                                            }
+                                                        }}
+                                                        className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold py-3 rounded-xl transition shadow-lg shadow-emerald-900/30 disabled:opacity-60"
+                                                    >
+                                                        <Download size={18} />
+                                                        {generatingPdf ? 'Generating PDF...' : 'Download PDF Report'}
+                                                    </button>
                                                 </div>
                                             )}
                                         </div>
@@ -1196,34 +1534,331 @@ export default function PatientDashboard() {
                                     </div>
                                 </div>
                             )}
+
+                            {/* BRAIN MRI TAB */}
+                            {medicalRecordsSubTab === 'brain' && (
+                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                                    {/* Upload Section */}
+                                    <div className="lg:col-span-1 space-y-4">
+                                        <div className="bg-gradient-to-br from-purple-900/20 to-purple-800/10 border border-purple-500/20 rounded-2xl p-6">
+                                            <h3 className="font-bold mb-4 flex items-center gap-2 text-purple-400">
+                                                <Upload size={18} /> Upload Brain MRI
+                                            </h3>
+                                            <p className="text-xs text-gray-500 mb-4">Upload a Brain MRI scan (T1/T2/FLAIR). The AI will classify it as: Glioma, Meningioma, Pituitary, or No Tumor.</p>
+
+                                            <label className="block border-2 border-dashed border-purple-500/30 rounded-xl p-8 text-center hover:bg-purple-500/5 transition cursor-pointer">
+                                                <input type="file" onChange={(e) => setBrainMriFile(e.target.files?.[0] || null)} className="hidden" accept="image/*" />
+                                                <div>
+                                                    {brainMriFile
+                                                        ? <p className="text-purple-400 font-bold">{brainMriFile.name}</p>
+                                                        : <><p className="text-gray-400 mb-2">Click to browse MRI scan</p><p className="text-xs text-gray-600">Supports PNG, JPG</p></>
+                                                    }
+                                                </div>
+                                            </label>
+
+                                            <button
+                                                disabled={!brainMriFile || brainMriUploading}
+                                                onClick={async () => {
+                                                    if (!brainMriFile || !auth.currentUser) return;
+                                                    if (!consent) { alert("Please provide consent for AI analysis."); return; }
+                                                    setBrainMriUploading(true);
+                                                    setBrainMriProgress("Uploading MRI...");
+                                                    setBrainMriPrediction(null);
+                                                    try {
+                                                        const formData = new FormData();
+                                                        formData.append("file", brainMriFile);
+                                                        setBrainMriProgress("Running AI analysis...");
+                                                        const response = await fetch(getApiUrl('/predict_brain'), { method: "POST", body: formData });
+                                                        if (!response.ok) { const e = await response.json().catch(() => ({})); throw new Error(e.detail || "Brain MRI analysis failed"); }
+                                                        const data = await response.json();
+                                                        setBrainMriPrediction({ ...data, fileName: brainMriFile.name });
+                                                        // Save to Firestore
+                                                        await addDoc(collection(db, "medical_records"), {
+                                                            patientId: auth.currentUser.uid,
+                                                            patientName: userProfile?.fullName || "Unknown",
+                                                            patientEmail: auth.currentUser.email || "N/A",
+                                                            patientMobile: userProfile?.mobile || "N/A",
+                                                            type: "BRAIN",
+                                                            fileName: brainMriFile.name,
+                                                            fileUrl: data.file_url,
+                                                            heatmapUrl: data.heatmap_url || "",
+                                                            status: "PENDING_REVIEW",
+                                                            uploadedAt: new Date().toISOString(),
+                                                            aiPrediction: data.prediction,
+                                                            aiConfidence: data.confidence,
+                                                            aiSeverity: data.severity,
+                                                            aiRiskLevel: data.risk_level,
+                                                            primaryFinding: data.primary_finding,
+                                                        });
+                                                        setBrainMriFile(null);
+                                                        alert("Brain MRI Analysis Complete!");
+                                                    } catch (err: any) {
+                                                        alert(err.message || "Brain MRI analysis failed.");
+                                                    } finally {
+                                                        setBrainMriUploading(false);
+                                                        setBrainMriProgress("");
+                                                    }
+                                                }}
+                                                className="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 rounded-lg mt-4 disabled:opacity-50 transition"
+                                            >
+                                                {brainMriUploading ? (brainMriProgress || 'Analyzing...') : 'Analyze Brain MRI'}
+                                            </button>
+
+                                            {brainMriPrediction && (
+                                                <div className="mt-4 space-y-4">
+                                                    <div className={`rounded-xl p-4 ${brainMriPrediction.prediction === 'NOTUMOR' ? 'bg-gradient-to-r from-emerald-600 to-teal-600' : 'bg-gradient-to-r from-purple-700 to-red-700'}`}>
+                                                        <div className="flex items-center gap-3">
+                                                            <CheckCircle size={22} className="text-white" />
+                                                            <div>
+                                                                <h5 className="font-bold text-white">{brainMriPrediction.primary_finding}</h5>
+                                                                <p className="text-white/70 text-xs">Confidence: {parseFloat(brainMriPrediction.confidence || 0).toFixed(1)}%</p>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    <div className="grid grid-cols-2 gap-3">
+                                                        <div className="bg-purple-500/10 border border-purple-500/30 rounded-lg p-3">
+                                                            <p className="text-xs text-purple-300 uppercase font-semibold mb-1">Severity</p>
+                                                            <p className="text-white font-bold">{brainMriPrediction.severity}</p>
+                                                        </div>
+                                                        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3">
+                                                            <p className="text-xs text-red-300 uppercase font-semibold mb-1">Risk Level</p>
+                                                            <p className="text-white font-bold">{brainMriPrediction.risk_level}</p>
+                                                        </div>
+                                                    </div>
+
+                                                    {brainMriPrediction.recommendations?.length > 0 && (
+                                                        <div className="bg-amber-900/20 border border-amber-500/30 rounded-xl p-4">
+                                                            <p className="text-xs text-amber-300 uppercase font-bold mb-2">Recommendations</p>
+                                                            <ul className="space-y-1">
+                                                                {brainMriPrediction.recommendations.slice(0, 3).map((r: string, i: number) => (
+                                                                    <li key={i} className="text-xs text-amber-100 flex gap-2"><span className="text-amber-400">→</span>{r}</li>
+                                                                ))}
+                                                            </ul>
+                                                        </div>
+                                                    )}
+
+                                                    <button
+                                                        disabled={generatingPdf}
+                                                        onClick={async () => {
+                                                            setGeneratingPdf(true);
+                                                            try {
+                                                                await generateDiagnosticReport({
+                                                                    patientName: userProfile?.fullName || 'Patient',
+                                                                    patientId: auth.currentUser?.uid || 'N/A',
+                                                                    patientEmail: auth.currentUser?.email || 'N/A',
+                                                                    patientMobile: userProfile?.mobile || 'N/A',
+                                                                    fileName: brainMriPrediction.fileName,
+                                                                    type: 'BRAIN',
+                                                                    prediction: brainMriPrediction.primary_finding,
+                                                                    confidence: String(brainMriPrediction.confidence),
+                                                                    severity: brainMriPrediction.severity,
+                                                                    riskLevel: brainMriPrediction.risk_level,
+                                                                    uploadedAt: new Date().toISOString(),
+                                                                    fileUrl: brainMriPrediction.file_url,
+                                                                    heatmapUrl: brainMriPrediction.heatmap_url,
+                                                                });
+                                                            } finally {
+                                                                setGeneratingPdf(false);
+                                                            }
+                                                        }}
+                                                        className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-bold py-3 rounded-xl transition disabled:opacity-60"
+                                                    >
+                                                        <Download size={16} />
+                                                        {generatingPdf ? 'Generating...' : 'Download Brain MRI Report'}
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* Right: Class probability display & History */}
+                                    <div className="lg:col-span-2 space-y-6">
+                                        <div className="bg-white/5 border border-white/10 rounded-2xl p-6">
+                                            <h3 className="font-bold text-lg mb-4 text-purple-400">🧠 About Brain Tumor Detection</h3>
+                                            <p className="text-gray-300 text-sm leading-relaxed mb-4">
+                                                Our AI model analyzes brain MRI scans to classify them into 4 categories.
+                                                It uses a ResNet18 deep learning model trained on thousands of MRI scans.
+                                            </p>
+                                            {brainMriPrediction && (
+                                                <div className="space-y-3">
+                                                    <p className="text-xs text-gray-400 uppercase font-bold mb-3">Class Probabilities</p>
+                                                    {Object.entries(brainMriPrediction.class_probabilities || {}).map(([cls, prob]: [string, any]) => (
+                                                        <div key={cls}>
+                                                            <div className="flex justify-between mb-1">
+                                                                <span className="text-sm capitalize text-gray-300 font-medium">{cls === 'notumor' ? 'No Tumor' : cls.charAt(0).toUpperCase() + cls.slice(1)}</span>
+                                                                <span className="text-sm font-bold text-white">{parseFloat(prob).toFixed(1)}%</span>
+                                                            </div>
+                                                            <div className="w-full bg-gray-700 rounded-full h-2.5">
+                                                                <div
+                                                                    className={`h-2.5 rounded-full transition-all duration-700 ${cls === 'notumor' ? 'bg-emerald-500' : cls === 'glioma' ? 'bg-red-500' : cls === 'meningioma' ? 'bg-orange-500' : 'bg-purple-500'}`}
+                                                                    style={{ width: `${prob}%` }}
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {!brainMriPrediction && (
+                                                <div className="grid grid-cols-2 gap-4 mt-4">
+                                                    {[{ label: 'Glioma', color: 'bg-red-500/20 border-red-500/30 text-red-300', desc: 'Arises from glial cells. Can be high or low grade.' }, { label: 'Meningioma', color: 'bg-orange-500/20 border-orange-500/30 text-orange-300', desc: 'Usually benign, grows from meninges.' }, { label: 'Pituitary', color: 'bg-purple-500/20 border-purple-500/30 text-purple-300', desc: 'Affects hormone secretion. Often treatable.' }, { label: 'No Tumor', color: 'bg-emerald-500/20 border-emerald-500/30 text-emerald-300', desc: 'Normal MRI with no tumor detected.' }].map(item => (
+                                                        <div key={item.label} className={`p-4 rounded-xl border ${item.color}`}>
+                                                            <p className="font-bold text-sm mb-1">{item.label}</p>
+                                                            <p className="text-xs opacity-70">{item.desc}</p>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        {/* Brain MRI History Section */}
+                                        <div>
+                                            <h3 className="font-bold mb-4 flex items-center gap-2"><FileText size={18} className="text-purple-400" /> Brain MRI History</h3>
+
+                                            {brainRecords.length === 0 ? (
+                                                <div className="bg-white/5 border border-white/10 rounded-xl p-8 text-center">
+                                                    <FileText size={48} className="mx-auto text-gray-600 mb-4" />
+                                                    <p className="text-gray-400">No Brain MRI records yet.</p>
+                                                    <p className="text-sm text-gray-500 mt-2">Upload a Brain MRI scan to get started.</p>
+                                                </div>
+                                            ) : (
+                                                <div className="space-y-4">
+                                                    {brainRecords.map(record => (
+                                                        <div key={record.id} className="bg-white/5 border border-white/10 rounded-xl overflow-hidden transition hover:bg-white/10">
+                                                            <div
+                                                                className="p-4 flex items-center justify-between cursor-pointer"
+                                                                onClick={() => setExpandedRecordId(expandedRecordId === record.id ? null : record.id)}
+                                                            >
+                                                                <div className="flex items-center gap-4">
+                                                                    <div className="h-12 w-12 bg-black rounded-lg overflow-hidden border border-white/10 flex items-center justify-center">
+                                                                        {record.fileUrl ? (
+                                                                            <ImageViewer
+                                                                                imageUrl={record.fileUrl}
+                                                                                fileName={record.fileName}
+                                                                                alt="MRI Scan"
+                                                                                className="h-full w-full object-cover"
+                                                                                showControls={false}
+                                                                            />
+                                                                        ) : (
+                                                                            <FileText size={24} className="text-gray-400" />
+                                                                        )}
+                                                                    </div>
+                                                                    <div>
+                                                                        <p className="font-bold text-white">{record.fileName}</p>
+                                                                        <p className="text-xs text-gray-400">
+                                                                            {new Date(record.uploadedAt).toLocaleDateString()}
+                                                                        </p>
+                                                                    </div>
+                                                                </div>
+                                                                <div className="flex items-center gap-2">
+                                                                    <span className={`px-3 py-1 rounded-full text-xs font-bold ${record.status === 'REVIEWED' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-yellow-500/20 text-yellow-400'}`}>
+                                                                        {record.status === 'REVIEWED' ? 'Reviewed' : 'Pending'}
+                                                                    </span>
+                                                                    <button
+                                                                        onClick={(e) => handleDelete(record.id, e)}
+                                                                        className="p-2 bg-white/5 hover:bg-red-500/20 hover:text-red-500 rounded-full transition"
+                                                                        title="Delete Record"
+                                                                    >
+                                                                        <Trash2 size={16} />
+                                                                    </button>
+                                                                </div>
+                                                            </div>
+
+                                                            {expandedRecordId === record.id && (
+                                                                <div className="px-4 pb-4 pt-0 border-t border-white/5 bg-black/20">
+                                                                    <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+                                                                        {record.fileUrl && (
+                                                                            <div className="relative aspect-square">
+                                                                                <ImageViewer
+                                                                                    imageUrl={record.fileUrl}
+                                                                                    fileName={record.fileName || 'Brain MRI'}
+                                                                                    alt="Brain MRI"
+                                                                                    className="h-full w-full object-contain"
+                                                                                    showControls={true}
+                                                                                />
+                                                                                {record.heatmapUrl && (
+                                                                                    <div className="absolute inset-0 pointer-events-none">
+                                                                                        <img src={record.heatmapUrl} className="w-full h-full object-contain mix-blend-screen opacity-60" alt="Heatmap" />
+                                                                                    </div>
+                                                                                )}
+                                                                            </div>
+                                                                        )}
+                                                                        <div>
+                                                                            <p className="text-lg font-bold text-white capitalize">{record.primaryFinding || record.aiPrediction || "Pending"}</p>
+                                                                            <div className="flex flex-col gap-2 my-2">
+                                                                                <p className="text-sm text-gray-400">Confidence: <span className="text-blue-400">{parseFloat(record.aiConfidence || "0").toFixed(1)}%</span></p>
+                                                                                {record.aiSeverity && (
+                                                                                    <div className="grid grid-cols-2 gap-2 text-xs">
+                                                                                        <div className="bg-white/10 p-2 rounded">
+                                                                                            <span className="text-gray-500 block uppercase text-[8px]">Severity</span>
+                                                                                            <span className="text-white font-bold">{record.aiSeverity}</span>
+                                                                                        </div>
+                                                                                        <div className="bg-white/10 p-2 rounded">
+                                                                                            <span className="text-gray-500 block uppercase text-[8px]">Risk Est.</span>
+                                                                                            <span className="text-yellow-400 font-bold">{record.aiRiskLevel}</span>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                )}
+                                                                            </div>
+                                                                            {record.status === 'REVIEWED' && record.doctorNote && (
+                                                                                <div className="mt-4 bg-emerald-500/10 border border-emerald-500/20 p-3 rounded-lg">
+                                                                                    <p className="text-xs font-bold text-emerald-400 mb-1">Doctor's Note:</p>
+                                                                                    <p className="text-sm text-gray-200 italic mb-2">"{record.doctorNote}"</p>
+                                                                                    <p className="text-xs text-gray-500 mt-2">
+                                                                                        By: {record.doctorName || "Dr. Staff"} • {new Date(record.reviewedAt || new Date()).toLocaleString()}
+                                                                                    </p>
+                                                                                </div>
+                                                                            )}
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     )}
 
                     {/* TAB: HEALTH TRACKER */}
                     {activeTab === 'tracking' && (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-8 max-w-6xl">
-                            <div className="bg-black/20 border border-white/10 rounded-2xl p-6">
-                                <h3 className="font-bold flex items-center gap-2 mb-4"><Activity className="text-pink-400" /> Vitals Entry</h3>
-                                <div className="space-y-4">
-                                    <input type="text" placeholder="Blood Pressure (e.g. 120/80)" value={vitals.bp} onChange={(e) => setVitals({ ...vitals, bp: e.target.value })} className="w-full bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
-                                    <input type="text" placeholder="Heart Rate (bpm)" value={vitals.heartRate} onChange={(e) => setVitals({ ...vitals, heartRate: e.target.value })} className="w-full bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
-                                    <div className="flex gap-4">
-                                        <input type="text" placeholder="Weight (kg)" value={vitals.weight} onChange={(e) => setVitals({ ...vitals, weight: e.target.value })} className="flex-1 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
-                                        <input type="text" placeholder="Temp (°F)" value={vitals.temp} onChange={(e) => setVitals({ ...vitals, temp: e.target.value })} className="flex-1 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
-                                    </div>
-                                    <button onClick={handleSaveVitals} className="w-full bg-pink-600 hover:bg-pink-700 text-white font-bold py-3 rounded-lg transition">Log Vitals</button>
-                                </div>
-                            </div>
+                        <div className="max-w-6xl">
+                            <LiveVitals />
 
-                            <div className="bg-black/20 border border-white/10 rounded-2xl p-6">
-                                <h3 className="font-bold flex items-center gap-2 mb-4"><Clipboard className="text-orange-400" /> Symptom Journal</h3>
-                                <textarea
-                                    placeholder="Describe your symptoms (e.g. headache, fever since yesterday)..."
-                                    value={symptoms}
-                                    onChange={(e) => setSymptoms(e.target.value)}
-                                    className="w-full h-32 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-orange-500 outline-none resize-none"
-                                />
-                                <button onClick={handleSaveSymptoms} className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold py-3 rounded-lg mt-4 transition">Save Entry</button>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                                <div className="bg-black/20 border border-white/10 rounded-2xl p-6">
+                                    <h3 className="font-bold flex items-center gap-2 mb-4"><Activity className="text-pink-400" /> Vitals Entry</h3>
+                                    <div className="space-y-4">
+                                        <input type="text" placeholder="Blood Pressure (e.g. 120/80)" value={vitals.bp} onChange={(e) => setVitals({ ...vitals, bp: e.target.value })} className="w-full bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
+                                        <input type="text" placeholder="Heart Rate (bpm)" value={vitals.heartRate} onChange={(e) => setVitals({ ...vitals, heartRate: e.target.value })} className="w-full bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
+                                        <div className="flex gap-4">
+                                            <input type="text" placeholder="Weight (kg)" value={vitals.weight} onChange={(e) => setVitals({ ...vitals, weight: e.target.value })} className="flex-1 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
+                                            <input type="text" placeholder="Temp (°F)" value={vitals.temp} onChange={(e) => setVitals({ ...vitals, temp: e.target.value })} className="flex-1 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-pink-500 outline-none" />
+                                        </div>
+                                        <button onClick={handleSaveVitals} className="w-full bg-pink-600 hover:bg-pink-700 text-white font-bold py-3 rounded-lg transition">Log Vitals</button>
+                                    </div>
+                                </div>
+
+                                <div className="bg-black/20 border border-white/10 rounded-2xl p-6">
+                                    <h3 className="font-bold flex items-center gap-2 mb-4"><Clipboard className="text-orange-400" /> Symptom Journal</h3>
+                                    <textarea
+                                        placeholder="Describe your symptoms (e.g. headache, fever since yesterday)..."
+                                        value={symptoms}
+                                        onChange={(e) => setSymptoms(e.target.value)}
+                                        className="w-full h-32 bg-white/5 border border-white/10 rounded-lg p-3 text-sm focus:border-orange-500 outline-none resize-none"
+                                    />
+                                    <button onClick={handleSaveSymptoms} className="w-full bg-orange-600 hover:bg-orange-700 text-white font-bold py-3 rounded-lg mt-4 transition">Save Entry</button>
+                                </div>
+
+                                {/* Symptom Checker Chatbot */}
+                                <div className="md:col-span-2">
+                                    <h3 className="font-bold flex items-center gap-2 mb-4"><Bot className="text-blue-400" /> AI Symptom Checker</h3>
+                                    <SymptomChatbot />
+                                </div>
                             </div>
                         </div>
                     )}

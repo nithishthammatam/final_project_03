@@ -235,13 +235,17 @@ class _WebAppScreenState extends State<WebAppScreen> {
                     });
                   },
                   onReceivedError: (controller, request, error) {
-                     // Ignore cancelled errors often thrown on redirects
-                     if (error.type != WebResourceErrorType.CANCELLED) {
-                        setState(() {
-                          _hasError = true;
-                          _isLoading = false;
-                        });
-                     }
+                    // Only show the error screen if it's for the main frame/page
+                    // Minor resource failures (images, etc.) shouldn't break the whole app
+                    if (request.isForMainFrame ?? true) {
+                      // Ignore cancelled errors often thrown on redirects
+                      if (error.type != WebResourceErrorType.CANCELLED) {
+                         setState(() {
+                           _hasError = true;
+                           _isLoading = false;
+                         });
+                      }
+                    }
                   },
                   onProgressChanged: (controller, progress) {
                     setState(() {

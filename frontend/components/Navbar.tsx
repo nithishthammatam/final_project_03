@@ -6,18 +6,19 @@ import { usePathname, useRouter } from 'next/navigation';
 import { auth, db } from '@/lib/firebase';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
+import { getApiUrl } from '@/lib/config';
 
 export default function Navbar() {
     const pathname = usePathname();
     const router = useRouter();
     const [user, setUser] = useState<any>(null);
     const [homeLink, setHomeLink] = useState('/');
+    const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
 
     useEffect(() => {
         const unsubscribe = onAuthStateChanged(auth, async (currentUser: any) => {
             setUser(currentUser);
             if (currentUser) {
-                // Fetch Role to determine Dashboard URL
                 try {
                     const userDoc = await getDoc(doc(db, "users", currentUser.uid));
                     if (userDoc.exists()) {
@@ -25,7 +26,6 @@ export default function Navbar() {
                         if (role === 'DOCTOR') setHomeLink('/doctor');
                         else setHomeLink('/patient');
                     } else {
-                        // Default fallback if no profile found
                         setHomeLink('/patient');
                     }
                 } catch (e) {
@@ -39,6 +39,24 @@ export default function Navbar() {
         return () => unsubscribe();
     }, []);
 
+    // Real-time backend health check every 30 seconds
+    useEffect(() => {
+        const checkBackend = async () => {
+            try {
+                const res = await fetch(getApiUrl('/health'), {
+                    method: 'GET',
+                    signal: AbortSignal.timeout(5000),
+                });
+                setBackendOnline(res.ok);
+            } catch {
+                setBackendOnline(false);
+            }
+        };
+        checkBackend();
+        const interval = setInterval(checkBackend, 30000);
+        return () => clearInterval(interval);
+    }, []);
+
     const handleLogout = async () => {
         try {
             await signOut(auth);
@@ -50,13 +68,19 @@ export default function Navbar() {
     };
 
     const navLinks = [
-        { name: 'Home', href: homeLink }, // Use dynamic link
+        { name: 'Home', href: homeLink },
+        ...(user ? [
+            { name: '📊 Analytics', href: '/analytics' },
+            { name: '💡 Health Tips', href: '/health-tips' },
+            { name: '💬 Messages', href: '/messages' },
+            { name: '🧊 3D Viewer', href: '/3d-viewer' }
+        ] : []),
     ];
 
     return (
         <nav className="sticky top-0 z-50 w-full border-b border-white/10 bg-white/5 backdrop-blur-xl supports-[backdrop-filter]:bg-white/5">
             <div className="flex h-20 w-full items-center justify-between px-6 lg:px-8">
-                {/* Logo Section - ALWAYS Link to Landing Page */}
+                {/* Logo */}
                 <Link href="/" className="flex items-center gap-3 group">
                     <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-tr from-blue-600 to-blue-400 text-white shadow-lg shadow-blue-500/20 transition-transform duration-300 group-hover:scale-105">
                         <Activity className="h-6 w-6" />
@@ -66,7 +90,7 @@ export default function Navbar() {
                     </span>
                 </Link>
 
-                <div className="flex items-center gap-6">
+                <div className="flex items-center gap-4">
                     {/* Navigation Links */}
                     <div className="hidden md:flex items-center gap-1 bg-white/5 p-1 rounded-full border border-white/10 backdrop-blur-md shadow-inner">
                         {navLinks.map((link) => {
@@ -89,7 +113,27 @@ export default function Navbar() {
                         })}
                     </div>
 
-                    {/* Action Button: Logout if user exists, Get Started otherwise */}
+                    {/* Real-time AI Backend Status */}
+                    {user && (
+                        <div
+                            title={
+                                backendOnline === null ? 'Checking AI status...' :
+                                    backendOnline ? 'AI Backend Online' : 'AI Backend Offline'
+                            }
+                            className={`hidden sm:flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full border transition-all duration-500 ${backendOnline === null ? 'border-gray-500/30 text-gray-400 bg-gray-500/10' :
+                                backendOnline ? 'border-emerald-500/30 text-emerald-400 bg-emerald-500/10' :
+                                    'border-red-500/30 text-red-400 bg-red-500/10'
+                                }`}
+                        >
+                            <span className={`w-1.5 h-1.5 rounded-full ${backendOnline === null ? 'bg-gray-400 animate-pulse' :
+                                backendOnline ? 'bg-emerald-400 animate-pulse' :
+                                    'bg-red-400'
+                                }`} />
+                            {backendOnline === null ? 'Checking...' : backendOnline ? 'AI Online' : 'AI Offline'}
+                        </div>
+                    )}
+
+                    {/* Auth Button */}
                     {user ? (
                         <div className="flex items-center gap-4">
                             <button

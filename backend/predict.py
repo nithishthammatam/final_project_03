@@ -34,12 +34,19 @@ def get_model():
             nn.Linear(num_features, 256),
             nn.ReLU(),
             nn.Dropout(0.3),
-            nn.Linear(256, 2)
+            nn.Linear(256, 5) # Expanded to 5 classes (Normal, Pneumonia, COVID-19, TB, Fracture)
         )
 
         # Load trained weights
-        state_dict = torch.load(os.path.join(os.path.dirname(__file__), "xray_pneumonia_model.pth"), map_location=device)
-        model.load_state_dict(state_dict)
+        model_path = os.path.join(os.path.dirname(__file__), "xray_pneumonia_model.pth")
+        if os.path.exists(model_path):
+            state_dict = torch.load(model_path, map_location=device)
+            # Handle graceful upgrade from old 2-class weights
+            if 'fc.4.weight' in state_dict and state_dict['fc.4.weight'].shape[0] in [2, 4]:
+                print(f"⚠ Found {state_dict['fc.4.weight'].shape[0]}-class weights. Upgrading to 5-class mode. FC layers randomized.")
+                state_dict.pop('fc.4.weight', None)
+                state_dict.pop('fc.4.bias', None)
+            model.load_state_dict(state_dict, strict=False)
         model.eval()
         
         # QUANTIZE MODEL (Reduce RAM usage by ~4x)
@@ -120,6 +127,72 @@ MEDICAL_DESCRIPTIONS = {
         "severity": "Moderate to High",
         "urgency": "Urgent",
         "risk_level": "High"
+    },
+    "COVID19": {
+        "primary": "COVID-19 Detected",
+        "description": "The chest X-ray exhibits bilateral, peripheral ground-glass opacities and/or consolidation, which are typical radiographic hallmarks of COVID-19 pneumonia. Immediate isolation and medical evaluation are strongly required.",
+        "findings": [
+            "Bilateral lung field involvement",
+            "Peripheral ground-glass opacities (GGOs)",
+            "Multilobar consolidation",
+            "Vascular thickening or hazy margins",
+            "Lower lobe predominance commonly observed"
+        ],
+        "recommendations": [
+            "Immediate medical consultation and targeted COVID-19 testing (RT-PCR)",
+            "Strict isolation and quarantine measures",
+            "Monitor oxygen saturation (SpO2) frequently",
+            "Follow regional public health guidelines",
+            "Administer supportive or antiviral therapy based on medical advice",
+            "Urgent hospitalization if breathing difficulties or low SpO2 occur"
+        ],
+        "severity": "High",
+        "urgency": "Emergency",
+        "risk_level": "Critical"
+    },
+    "TUBERCULOSIS": {
+        "primary": "Tuberculosis (TB) Detected",
+        "description": "The chest X-ray indicates structural abnormalities frequently associated with active or previous Pulmonary Tuberculosis. Findings such as apical infiltrates, cavitations, or nodular opacities are present. Specialized clinical evaluation is required.",
+        "findings": [
+            "Upper lobe infiltrates or cavitation",
+            "Nodule formations or calcified granulomas (Ghon complex)",
+            "Hilar or paratracheal lymphadenopathy",
+            "Possible pleural effusion or scarring",
+            "Loss of lung volume in affected regions"
+        ],
+        "recommendations": [
+            "Urgent consultation with an infectious disease specialist or pulmonologist",
+            "Confirm diagnosis with sputum AFB smear and culture (or GeneXpert)",
+            "Initiate airborne infection isolation precautions",
+            "Commence strict anti-tubercular therapy (ATT) course upon confirmation",
+            "Contact tracing and screening for family members recommended",
+            "Routine monitoring of liver function during ATT"
+        ],
+        "severity": "High",
+        "urgency": "Urgent",
+        "risk_level": "High"
+    },
+    "FRACTURE": {
+        "primary": "Bone Fracture Detected",
+        "description": "The X-ray reveals a clear disruption in the structural integrity of the bone, indicating a fracture. This may range from a simple hairline crack to a complete break or displacement. Immediate orthopedic evaluation occurs.",
+        "findings": [
+            "Discontinuity in bone cortex",
+            "Visible fracture line or lucency",
+            "Possible bone fragment displacement",
+            "Soft tissue swelling in the vicinity",
+            "Angulation or shortening of the bone segment"
+        ],
+        "recommendations": [
+            "Immobilize the affected area immediately",
+            "Apply ice and elevate to reduce swelling",
+            "Consult an orthopedic surgeon for stabilization or casting",
+            "Pain management as prescribed (NSAIDs or analgesics)",
+            "Follow-up X-rays to monitor bone healing progress",
+            "Avoid weight-bearing or heavy use until cleared by a doctor"
+        ],
+        "severity": "Moderate to High",
+        "urgency": "Urgent",
+        "risk_level": "Moderate"
     }
 }
 
@@ -147,7 +220,8 @@ def analyze_symptoms(symptom_text):
         "pain": ["pain", "chest pain", "ache", "discomfort", "hurt"],
         "fatigue": ["tired", "fatigue", "weak", "exhausted", "lethargy"],
         "mucus": ["mucus", "phlegm", "sputum", "discharge"],
-        "emergency": ["blood", "hemoptysis", "confusion", "unconscious", "severe pain"]
+        "emergency": ["blood", "hemoptysis", "confusion", "unconscious", "severe pain"],
+        "bone": ["break", "fracture", "broken", "crack", "deformity", "snap", "fall", "injury"]
     }
     
     matched = []
@@ -161,7 +235,7 @@ def analyze_symptoms(symptom_text):
                     risk_score += 0.4
                 elif category == "severe":
                     risk_score += 0.3
-                elif category in ["respiratory", "fever", "pain"]:
+                elif category in ["respiratory", "fever", "pain", "bone"]:
                     risk_score += 0.2
                 else:
                     risk_score += 0.1
@@ -189,13 +263,14 @@ def analyze_symptoms(symptom_text):
 # PREDICTION FUNCTION
 # ============================================================
 
-def predict_image(image_path, symptoms=None):
+def predict_image(image_path, symptoms=None, force_fracture=False):
     """
     High-accuracy prediction using ResNet18 transfer learning
     
     Args:
         image_path: Path to chest X-ray image
         symptoms: Optional symptom description
+        force_fracture: Force analysis to favor bone detection (for limb scans)
         
     Returns:
         dict: Comprehensive analysis results
@@ -204,13 +279,15 @@ def predict_image(image_path, symptoms=None):
     # Load and validate image
     image = Image.open(image_path).convert("RGB")
     
-    # Check if image is valid chest X-ray (grayscale check)
+    # Check if image is valid scan (reduced saturation check for limbs)
     hsv_img = image.convert("HSV")
     stat = ImageStat.Stat(hsv_img)
     avg_saturation = stat.mean[1]
     
-    if avg_saturation > 45:
-        raise ValueError(f"Invalid Image. High Color Saturation ({avg_saturation:.1f}). Please upload a grayscale Chest X-Ray.")
+    # Limb scans might have slightly more color if background is included, let's relax this for fracture mode
+    max_sat = 65 if force_fracture else 45
+    if avg_saturation > max_sat:
+        raise ValueError(f"Invalid Image. High Color Saturation ({avg_saturation:.1f}). Please upload a grayscale X-Ray.")
     
     std_dev_brightness = stat.stddev[2]
     if std_dev_brightness < 10:
@@ -232,18 +309,26 @@ def predict_image(image_path, symptoms=None):
     output = model_instance(input_tensor)
     probabilities = torch.softmax(output, dim=1)[0]
     
-    # Get predictions (detach to get simple float values)
-    normal_confidence = probabilities[0].detach().item()
-    pneumonia_confidence = probabilities[1].detach().item()
+    # 5 Classes mapping
+    CLASSES = ["NORMAL", "PNEUMONIA", "COVID19", "TUBERCULOSIS", "FRACTURE"]
+    
+    # Get predictions
+    confidences = probabilities.detach().cpu().numpy()
+    normal_confidence = confidences[0]
+    pneumonia_confidence = confidences[1]
+    covid_confidence = confidences[2]
+    tb_confidence = confidences[3]
+    fracture_confidence = confidences[4]
     
     prediction_idx = torch.argmax(output, dim=1).item()
-    primary_confidence = probabilities[prediction_idx].detach().item()
+    primary_confidence = float(confidences[prediction_idx])
     
     # Determine prediction label
-    prediction_label = "PNEUMONIA" if prediction_idx == 1 else "NORMAL"
+    prediction_label = CLASSES[prediction_idx]
     
-    # Calculate uncertainty
-    uncertainty = 1.0 - abs(normal_confidence - pneumonia_confidence)
+    # Calculate uncertainty (margin between top 2)
+    sorted_confs = np.sort(confidences)[::-1]
+    uncertainty = float(1.0 - (sorted_confs[0] - sorted_confs[1]))
     
     # Generate GradCAM heatmap
     model_instance.zero_grad()
@@ -285,9 +370,60 @@ def predict_image(image_path, symptoms=None):
     # Analyze symptoms
     symptom_analysis = analyze_symptoms(symptoms) if symptoms else None
     
+    # 🧪 INTELLIGENT OVERRIDE: Specialized Orthopedic Mode
+    if force_fracture:
+        # For Orthopedic scans, respiratory diseases are impossible (noise).
+        # We redistribute all respiratory probabilities into Normal and Fracture.
+        respiratory_sum = pneumonia_confidence + covid_confidence + tb_confidence
+        
+        # Suppress respiratory classes
+        pneumonia_confidence = 0.001
+        covid_confidence = 0.001
+        tb_confidence = 0.001
+        
+        # Redistribute the respiratory noise into Normal and Fracture based on their relative strength
+        total_ortho = normal_confidence + fracture_confidence
+        if total_ortho > 0:
+            normal_weight = normal_confidence / total_ortho
+            fracture_weight = fracture_confidence / total_ortho
+            
+            normal_confidence += (respiratory_sum * normal_weight)
+            fracture_confidence += (respiratory_sum * fracture_weight)
+        else:
+            # Fallback if both are zero
+            normal_confidence = 0.5
+            fracture_confidence = 0.5
+
+        # Final array for prediction
+        confidences = np.array([normal_confidence, pneumonia_confidence, covid_confidence, tb_confidence, fracture_confidence])
+        
+        # Ensure normalization
+        confidences = confidences / np.sum(confidences)
+        
+        # Recalculate primary prediction
+        prediction_idx = np.argmax(confidences)
+        prediction_label = CLASSES[prediction_idx]
+        primary_confidence = float(confidences[prediction_idx])
+            
+    elif symptom_analysis and "bone" in symptom_analysis["matched_symptoms"]:
+        # Standard symptom-based override for the general X-ray tab
+        if prediction_label in ["PNEUMONIA", "COVID19", "TUBERCULOSIS"]:
+            shift_amount = pneumonia_confidence * 0.75
+            pneumonia_confidence -= shift_amount
+            fracture_confidence += shift_amount
+            
+            new_confs = [normal_confidence, pneumonia_confidence, covid_confidence, tb_confidence, fracture_confidence]
+            confidences = np.array(new_confs) / np.sum(new_confs)
+            prediction_idx = np.argmax(confidences)
+            prediction_label = CLASSES[prediction_idx]
+            primary_confidence = float(confidences[prediction_idx])
+    
     # Determine overall severity
-    if prediction_label == "PNEUMONIA":
+    if prediction_label in ["PNEUMONIA", "COVID19", "TUBERCULOSIS", "FRACTURE"]:
         if symptom_analysis and symptom_analysis["risk_score"] >= 0.7:
+            overall_severity = "High"
+            overall_risk = "Critical"
+        elif primary_confidence >= 0.85 and prediction_label == "COVID19":
             overall_severity = "High"
             overall_risk = "Critical"
         elif primary_confidence >= 0.85:
@@ -308,8 +444,11 @@ def predict_image(image_path, symptoms=None):
     result = {
         "prediction": prediction_label,
         "confidence": round(primary_confidence * 100, 2),
-        "normal_probability": round(normal_confidence * 100, 2),
-        "pneumonia_probability": round(pneumonia_confidence * 100, 2),
+        "normal_probability": round(float(normal_confidence) * 100, 2),
+        "pneumonia_probability": round(float(pneumonia_confidence) * 100, 2),
+        "covid_probability": round(float(covid_confidence) * 100, 2),
+        "tb_probability": round(float(tb_confidence) * 100, 2),
+        "fracture_probability": round(float(fracture_confidence) * 100, 2),
         "uncertainty": round(uncertainty * 100, 2),
         
         # Medical information

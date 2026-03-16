@@ -4,7 +4,7 @@ import Navbar from '@/components/Navbar';
 import ImageViewer from '@/components/ImageViewer';
 import { db, auth } from '@/lib/firebase';
 import { collection, query, where, onSnapshot, doc, updateDoc, getDocs, limit, orderBy, getDoc } from 'firebase/firestore';
-import { Activity, Brain, CheckCircle, FileText, User, Calendar, Clock, Search, X as XIcon } from 'lucide-react';
+import { Activity, Brain, CheckCircle, FileText, User, Calendar, Clock, Search, X as XIcon, Mic, MicOff } from 'lucide-react';
 import { getApiUrl } from '@/lib/config';
 
 export default function DoctorDashboard() {
@@ -38,6 +38,49 @@ export default function DoctorDashboard() {
   const [searchError, setSearchError] = useState("");
   const [doctorProfile, setDoctorProfile] = useState<any>(null);
   const [activeMeeting, setActiveMeeting] = useState<string | null>(null);
+
+  // Dictation State
+  const recognitionRef = React.useRef<any>(null);
+  const [isListening, setIsListening] = useState(false);
+
+  const toggleListening = () => {
+    if (isListening) {
+      if (recognitionRef.current) recognitionRef.current.stop();
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert("Speech Recognition is not supported in this browser. Please use Google Chrome.");
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = false;
+
+    recognition.onstart = () => setIsListening(true);
+    recognition.onresult = (event: any) => {
+      let newTranscript = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          newTranscript += event.results[i][0].transcript + " ";
+        }
+      }
+      if (newTranscript) {
+        setDoctorNote(prev => (prev ? prev.trim() + " " + newTranscript.trim() : newTranscript.trim()));
+      }
+    };
+    recognition.onerror = (e: any) => {
+      console.error("Speech Recognition Error:", e);
+      setIsListening(false);
+    };
+    recognition.onend = () => setIsListening(false);
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  };
 
   // Fetch Doctor Profile
   useEffect(() => {
@@ -262,10 +305,13 @@ export default function DoctorDashboard() {
 
       const formData = new FormData();
       formData.append("file", file);
-      if (patientSymptoms?.details) formData.append("symptoms", patientSymptoms.details);
+      if (patientSymptoms?.details && selectedRecord.type !== 'BRAIN') {
+        formData.append("symptoms", patientSymptoms.details);
+      }
 
-      // Call Backend
-      const aiResponse = await fetch(getApiUrl('/predict'), {
+      // Call Backend dynamically based on type
+      const endpoint = selectedRecord.type === 'BRAIN' ? '/predict_brain' : '/predict';
+      const aiResponse = await fetch(getApiUrl(endpoint), {
         method: "POST",
         body: formData,
       });
@@ -277,16 +323,23 @@ export default function DoctorDashboard() {
 
       const result = await aiResponse.json();
 
-      setPrediction(result.prediction);
+      setPrediction(result.prediction || result.primary_finding);
       setConfidence(String(result.confidence));
       setAiMetrics({
         severity: result.severity,
         uncertainty: result.uncertainty,
         riskLevel: result.risk_level,
-        symptomRisk: result.symptom_risk
+        symptomRisk: result.symptom_risk,
+        probs: {
+          normal: result.normal_probability,
+          pneumonia: result.pneumonia_probability,
+          covid: result.covid_probability,
+          tb: result.tb_probability,
+          fracture: result.fracture_probability
+        }
       });
       const baseUrl = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
-      setHeatmap(baseUrl + "/" + result.heatmap_path);
+      setHeatmap(baseUrl + "/" + (result.heatmap_path || result.heatmap_url?.split('/').pop()));
 
     } catch (error: any) {
       console.error("AI Analysis Error:", error);
@@ -316,7 +369,12 @@ export default function DoctorDashboard() {
         doctorId: auth.currentUser?.uid,
         doctorName: doctorProfile?.fullName || userMap[auth.currentUser?.uid || '']?.fullName || "Doctor",
         hospitalName: doctorProfile?.hospitalName || "MediXpert Clinic",
-        doctorAddress: doctorProfile?.address || "Online"
+        doctorAddress: doctorProfile?.address || "Online",
+        normal_probability: aiMetrics.probs?.normal || null,
+        pneumonia_probability: aiMetrics.probs?.pneumonia || null,
+        covid_probability: aiMetrics.probs?.covid || null,
+        tb_probability: aiMetrics.probs?.tb || null,
+        fracture_probability: aiMetrics.probs?.fracture || null
       });
       alert("Report Sent to Patient!");
       setSelectedRecord(null); // Clear selection
@@ -390,12 +448,10 @@ export default function DoctorDashboard() {
                 {viewMode === 'queue' ? <User className="text-blue-400" /> : <Clock className="text-purple-400" />}
                 {viewMode === 'queue' ? 'Patient Queue' : 'Appointments'}
               </h2>
-              <button
-                onClick={() => window.location.reload()}
-                className="text-xs bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded text-gray-300 transition"
-              >
-                Refresh
-              </button>
+              <span className="flex items-center gap-1.5 text-xs text-emerald-400 font-semibold bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full">
+                <span className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
+                Live
+              </span>
             </div>
 
             {error && (
@@ -464,7 +520,14 @@ export default function DoctorDashboard() {
                               severity: recordData.aiSeverity,
                               uncertainty: recordData.aiUncertainty,
                               riskLevel: recordData.aiRiskLevel,
-                              symptomRisk: recordData.symptomRisk
+                              symptomRisk: recordData.symptomRisk,
+                              probs: {
+                                normal: recordData.normal_probability,
+                                pneumonia: recordData.pneumonia_probability,
+                                covid: recordData.covid_probability,
+                                tb: recordData.tb_probability,
+                                fracture: recordData.fracture_probability
+                              }
                             });
                             setHeatmap(recordData.heatmapUrl || "");
                             setDoctorNote(recordData.doctorNote || "");
@@ -521,7 +584,14 @@ export default function DoctorDashboard() {
                         severity: record.aiSeverity,
                         uncertainty: record.aiUncertainty,
                         riskLevel: record.aiRiskLevel,
-                        symptomRisk: record.symptomRisk
+                        symptomRisk: record.symptomRisk,
+                        probs: {
+                          normal: record.normal_probability,
+                          pneumonia: record.pneumonia_probability,
+                          covid: record.covid_probability,
+                          tb: record.tb_probability,
+                          fracture: record.fracture_probability
+                        }
                       });
                       setHeatmap(record.heatmapUrl || "");
 
@@ -726,7 +796,7 @@ export default function DoctorDashboard() {
                   <div className="bg-black/40 rounded-xl border border-white/10 p-4 relative overflow-hidden">
                     <div className="flex justify-between items-center mb-3 relative z-10">
                       <h3 className="font-bold text-gray-300 flex items-center gap-2"><Brain size={16} className="text-purple-400" /> AI Analysis</h3>
-                      {(selectedRecord.type === 'XRAY' || !selectedRecord.type) && (
+                      {(selectedRecord.type === 'XRAY' || selectedRecord.type === 'BRAIN' || !selectedRecord.type) && (
                         <button
                           onClick={runAIAnalysis}
                           disabled={loading || (!selectedRecord.fileUrl && !selectedRecord.imagePreview)}
@@ -827,9 +897,21 @@ export default function DoctorDashboard() {
 
                   {/* Doctor Diagnosis */}
                   <div className="bg-white/5 p-5 rounded-xl border border-white/5 flex-1 flex flex-col">
-                    <h3 className="font-bold mb-4 flex items-center gap-2 text-sm text-blue-300">
-                      <FileText size={16} /> Clinical Diagnosis
-                    </h3>
+                    <div className="flex justify-between items-center mb-4">
+                      <h3 className="font-bold flex items-center gap-2 text-sm text-blue-300">
+                        <FileText size={16} /> Clinical Diagnosis
+                      </h3>
+                      <button
+                        onClick={toggleListening}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold transition shadow-lg ${isListening ? 'bg-red-500 hover:bg-red-600 text-white animate-pulse' : 'bg-white/10 hover:bg-white/20 text-gray-300'}`}
+                      >
+                        {isListening ? (
+                          <><MicOff size={14} /> Stop Dictation</>
+                        ) : (
+                          <><Mic size={14} /> Voice Dictation</>
+                        )}
+                      </button>
+                    </div>
 
                     {/* Feedback Toggle */}
                     {prediction && (
